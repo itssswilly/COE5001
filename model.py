@@ -463,6 +463,72 @@ def plot_energy_row(ax, df, base_ann, p, title):
     return be
 
 
+def plot_energy_stack(ax_m, df, base_ann, p, title):
+    """fig1 另一種表示法：上＝分解堆疊面積（正貢獻往上、負貢獻往下）+ 淨節省線；右副軸＝冷量覆蓋率（0% 對齊主軸 0 kW）。回傳 (be, 副軸)。"""
+    T = df["T_ret"].values
+    net = df["saving_kW"].values
+    comps = [("電動冰機省電 Q_air/COP_e", df["chiller_saved_kW"].values, C_ACC),
+             ("晶片升溫 -ΔP_IT", -df["dP_IT_kW"].values, C_RED),
+             ("輔機/UPS -ΔP_aux", -df["dP_aux_kW"].values, "#8172B3")]
+    up, dn = np.zeros_like(T), np.zeros_like(T)
+    for lab, v, c in comps:                       # 各分量依正負分別往上、往下堆疊
+        pos, neg = np.clip(v, 0, None), np.clip(v, None, 0)
+        if pos.max() > 1e-6:
+            ax_m.fill_between(T, up, up + pos, color=c, alpha=0.45, lw=0, label=lab)
+            lab = None
+        if neg.min() < -1e-6:
+            ax_m.fill_between(T, dn, dn + neg, color=c, alpha=0.45, lw=0, label=lab)
+        up, dn = up + pos, dn + neg
+
+    ax_m.plot(T, net, color="k", lw=2.5, label="淨節省 ΔP（= 上下面積相加）", zorder=4)
+    ax_m.axhline(0, color="k", lw=0.8)
+    be = zero_crossings(T, net)
+    if be:
+        ax_m.plot(be, np.zeros(len(be)), "o", ms=6, mfc="white", mec="k", mew=1.2, zorder=5)
+    i = int(np.nanargmax(net))
+    ax_m.plot(T[i], net[i], "k*", ms=13, zorder=5)
+    ax_m.annotate(f"最大淨節省 {net[i]:+.0f} kW @ {T[i]:.1f} °C", (T[i], net[i]),
+                  xytext=(8, 10), textcoords="offset points", fontsize=9, fontweight="bold",
+                  bbox=dict(boxstyle="round,pad=0.25", fc="white", ec="none", alpha=0.85), zorder=6)
+    ax_m.axvline(p.T_supply_limit + p.loop_dT, color="red", ls=":", lw=1)
+    ax_m.text(p.T_supply_limit + p.loop_dT + 0.3, 0.98, "供水 45 °C 上限", transform=ax_m.get_xaxis_transform(),
+              color="red", fontsize=8, va="top")
+    be_txt = ("損益兩平（○）：" + "、".join(f"{t:.1f}" for t in be) + " °C") if be else "無損益兩平點（全範圍較耗電）"
+    ax_m.text(0.99, 0.02, be_txt + f"\nBaseline 年平均總耗電 {base_ann['P_avg_kW']/1e3:.2f} MW",
+              transform=ax_m.transAxes, ha="right", va="bottom", fontsize=8.5, color="0.25")
+    ax_m.set_ylabel("多耗電 ←　相對 Baseline 年平均功率 (kW)　→ 省電")
+    ax_m.set_title(f"{title}\n容量 {p.ads_size_factor}×Q_air，k_leak {p.k_leak*100:.2f}%/K", fontsize=10)
+    ax_m.set_xlabel("液冷回水溫度 T_ret (°C)")
+    ax_m.grid(alpha=0.3)
+
+    a2 = ax_m.twinx()
+    c = df["scn_ads_coverage"].values * 100
+    c = np.where((c > 0) | (np.r_[c[1:], 0] > 0), c, np.nan)   # 未啟用段（0%）不畫，避免壓在 0 kW 線上
+    cov, = a2.plot(T, c, color="#1F5F3A", ls="--", lw=1.6,
+                   label="吸附機冷量覆蓋率（右軸）")
+    a2.set_ylabel("吸附機冷量覆蓋率 %", color="#1F5F3A", loc="top")
+    a2.tick_params(axis="y", colors="#1F5F3A")
+    h, l = ax_m.get_legend_handles_labels()
+    ax_m.legend(h + [cov], l + [cov.get_label()], fontsize=8, loc="lower left", framealpha=0.95)
+    return be, a2
+
+
+def fig_energy_stack(rows, path):
+    """rows: [(df, base_ann, p, title), ...]，每組一欄；各欄主圖共用縱軸刻度。"""
+    fig, ax = plt.subplots(1, len(rows), figsize=(7.5 * len(rows), 6.5), squeeze=False, layout="constrained")
+    ax = ax[0]
+    twins = [plot_energy_stack(ax[j], df, base_ann, p, title)[1]
+             for j, (df, base_ann, p, title) in enumerate(rows)]
+    lo = min(a.get_ylim()[0] for a in ax); hi = max(a.get_ylim()[1] for a in ax)
+    k = 100 / (0.9 * hi)                          # 右軸 100% 落在主軸上緣 90% 處，0% 對齊 0 kW
+    for a, t in zip(ax, twins):
+        a.set_ylim(lo, hi)
+        t.set_ylim(lo * k, hi * k)
+        t.set_yticks([0, 25, 50, 75, 100])
+    save_fig(fig, path)
+    plt.close(fig)
+
+
 def cashflow_panel(ax, eco, title, life):
     cf, dcum, cum = eco["cf"], eco["dcum"], eco["cum"]
     yrs = np.arange(len(cf))
@@ -558,6 +624,8 @@ def main():
     fig.tight_layout()
     save_fig(fig, OUT / "fig1_溫度vs總耗電.png")
     plt.close(fig)
+    fig_energy_stack([(dfA, baseA, pA, "A 冷水基準"), (dfB, baseB, pB, "B 溫水基準（供水 40 °C）")],
+                     OUT / "fig1b_節能分解堆疊.png")
 
     fig, axs = plt.subplots(1, 3, figsize=(18, 5))
     cmap = plt.get_cmap("viridis")
